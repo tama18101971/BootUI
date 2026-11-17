@@ -32,6 +32,7 @@ from proteus32_protocol import (
     ST_DICT,
     ST_ERR_VERIFY,
     TIMEOUT_ERASE,
+    connect_bootloader_v2,
     make_packet,
     open_port,
     probe_protocol_v2,
@@ -120,7 +121,10 @@ def set_window_dark_titlebar(window, dark: bool):
 def describe_status(status):
     """Human-readable description of an ST status code (or missing response)."""
     if status is None:
-        return "нет ответа от загрузчика (проверьте режим IAP: зажмите кнопку при включении питания)"
+        return (
+            "нет ответа от загрузчика (проверьте GND, RX/TX, SWIO (PD1) через 1 кОм "
+            "от TX адаптера или войдите вручную кнопкой PC3 при включении)"
+        )
     return ST_DICT.get(status, f"неизвестный статус 0x{status:02X}")
 
 
@@ -181,11 +185,12 @@ class FlasherWorker(threading.Thread):
             ser.reset_input_buffer()
             ser.reset_output_buffer()
 
-            probe_data, probe_err = probe_protocol_v2(ser)
+            probe_data, probe_err = connect_bootloader_v2(ser, self.baudrate)
             if probe_data is None:
                 self.queue.put(("log", "ERROR", f"Загрузчик rev 2 не ответил: {probe_err}"))
-                self.queue.put(("log", "WARN", "Если на плате старый загрузчик rev 1, обновите его через WCH-Link:"))
-                self.queue.put(("log", "WARN", "Команды ERASE/END повреждают WL_FLASH на rev 1."))
+                self.queue.put(("log", "WARN", "Проверьте GND, RX/TX и SWIO (PD1): TX адаптера подключается к SWIO через 1 кОм."))
+                self.queue.put(("log", "WARN", "Для ручного входа зажмите PC3 при подаче питания; скорость UART — 460800."))
+                self.queue.put(("log", "WARN", "Если установлен загрузчик rev 1, обновите его через WCH-Link: ERASE/END повреждают WL_FLASH."))
                 return
 
             self.queue.put(("log", "OK", "Bootloader rev 2 подтвержден, связь стабильна."))
@@ -880,14 +885,14 @@ class FlasherApp:
             ser.reset_input_buffer()
             ser.reset_output_buffer()
 
-            probe_data, probe_err = probe_protocol_v2(ser)
+            probe_data, probe_err = connect_bootloader_v2(ser, baudrate)
             if probe_data is not None:
                 self.msg_queue.put(("probe_result", True, None))
                 self.msg_queue.put(("log", "OK", "Bootloader rev 2 успешно подтвержден (ответ 64 Б получен)."))
             else:
                 self.msg_queue.put(("probe_result", False, None))
                 self.msg_queue.put(("log", "WARN", f"Устройство не отвечает: {probe_err}"))
-                self.msg_queue.put(("log", "INFO", "Совет: зажмите кнопку на плате перед подачей питания для входа в IAP."))
+                self.msg_queue.put(("log", "INFO", "Для автосброса TX адаптера должен идти на SWIO через 1 кОм; вручную зажмите PC3 при включении."))
         except Exception as e:
             self.msg_queue.put(("probe_result", False, None))
             self.msg_queue.put(("log", "ERROR", f"Не удалось открыть порт {port}: {e}"))

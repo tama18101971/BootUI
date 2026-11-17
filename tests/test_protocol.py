@@ -213,6 +213,69 @@ def test_probe_rev1_silence():
     assert data is None and err
 
 
+def test_encode_swio_write_msb_first():
+    encoded = proto._encode_swio_write(0x7E, 0x5AA50400)
+    bits = "1" + format(0x7E, "07b") + "1" + format(0x5AA50400, "032b")
+    expected = bytes(0xFF if bit == "1" else 0xF0 for bit in bits)
+
+    assert len(encoded) == 41
+    assert encoded == expected
+
+
+def test_connect_bootloader_v2_already_in_iap():
+    fake = FakeSerial([read_frame(bytes(range(64)))])
+
+    data, err = proto.connect_bootloader_v2(fake)
+
+    assert err is None
+    assert data == bytes(range(64))
+    assert fake.baud_history == [460800]
+    assert fake.writes == [proto.make_packet(proto.CMD_IAP_READ, addr=proto.FLASH_BASE)]
+
+
+def test_connect_bootloader_v2_resets_over_swio(monkeypatch):
+    reset_frame_count = 5
+    data = bytes(range(64))
+    fake = FakeSerial([b""] * (1 + reset_frame_count) + [read_frame(data)])
+    delays = []
+    monkeypatch.setattr(proto.time, "sleep", delays.append)
+
+    got, err = proto.connect_bootloader_v2(fake, app_baud=460800, timeout=0.5)
+
+    assert err is None
+    assert got == data
+    assert fake.baud_history == [460800, proto.SWIO_BAUD, 460800]
+    assert fake.writes[0] == proto.make_packet(proto.CMD_IAP_READ, addr=proto.FLASH_BASE)
+    assert fake.writes[1:6] == [
+        proto._encode_swio_write(0x7E, 0x5AA50400),
+        proto._encode_swio_write(0x7D, 0x5AA50400),
+        proto._encode_swio_write(0x10, 0x00000001),
+        proto._encode_swio_write(0x10, 0x00000003),
+        proto._encode_swio_write(0x10, 0x00000001),
+    ]
+    assert fake.writes[6] == proto.make_packet(proto.CMD_IAP_READ, addr=proto.FLASH_BASE)
+    assert delays[-3:] == [0.002, 0.005, 0.015]
+
+
+def test_connect_bootloader_v2_unsupported_swio_baud():
+    class UnsupportedFastBaudSerial(FakeSerial):
+        @FakeSerial.baudrate.setter
+        def baudrate(self, value):
+            if value == proto.SWIO_BAUD:
+                raise proto.serial.SerialException("unsupported baud rate")
+            self._baudrate = value
+            self.baud_history.append(value)
+
+    fake = UnsupportedFastBaudSerial([b""])
+
+    data, err = proto.connect_bootloader_v2(fake)
+
+    assert data is None
+    assert "SWIO" in err
+    assert fake.baud_history == [460800]
+    assert len(fake.writes) == 1
+
+
 # ---- Both CLI clients share the module protocol ----
 
 
@@ -246,7 +309,10 @@ def test_end_timeout_fixed_in_cli(cli_client):
 
 def test_cmd_dump_end_to_end(cli_client, tmp_path, monkeypatch):
     data = bytes(range(256))
-    fake = FakeSerial([read_frame(data[i:i + 64]) for i in range(0, 256, 64)])
+    responses = [read_frame(data[i:i + 64]) for i in range(0, 256, 64)]
+    if hasattr(cli_client, "connect_bootloader_v2"):
+        responses.insert(0, read_frame(bytes(64)))
+    fake = FakeSerial(responses)
     monkeypatch.setattr(cli_client, "open_port", lambda port, baud: fake)
     out = tmp_path / "dump.bin"
 
@@ -254,20 +320,24 @@ def test_cmd_dump_end_to_end(cli_client, tmp_path, monkeypatch):
 
     assert rc == 0
     assert out.read_bytes() == data
-    for i, written in enumerate(fake.writes):
+    probe_offset = int(hasattr(cli_client, "connect_bootloader_v2"))
+    for i, written in enumerate(fake.writes[probe_offset:]):
         addr = 0x08000000 + i * 64
         assert written == cli_client.make_packet(cli_client.CMD_IAP_READ, addr=addr)
 
 
 def test_cmd_dump_reads_tz_vector_block(cli_client, tmp_path, monkeypatch):
-    fake = FakeSerial([read_frame(bytes(64))])
+    responses = [read_frame(bytes(64))]
+    if hasattr(cli_client, "connect_bootloader_v2"):
+        responses.insert(0, read_frame(bytes(64)))
+    fake = FakeSerial(responses)
     monkeypatch.setattr(cli_client, "open_port", lambda port, baud: fake)
     out = tmp_path / "dump.bin"
 
     rc = cli_client.cmd_dump("COM1", 460800, str(out), 0x08003F00, 64)
 
     assert rc == 0
-    assert fake.writes[0] == READ_VECTOR
+    assert fake.writes[-1] == READ_VECTOR
 
 
 def test_cmd_dump_rejects_bad_args(cli_client, tmp_path, monkeypatch):

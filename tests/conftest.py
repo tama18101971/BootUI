@@ -47,6 +47,17 @@ class FakeSerial:
         self.writes = []
         self.responses = list(responses or [])
         self.chunk_size = chunk_size
+        self._baudrate = 460800
+        self.baud_history = [self._baudrate]
+
+    @property
+    def baudrate(self):
+        return self._baudrate
+
+    @baudrate.setter
+    def baudrate(self, value):
+        self._baudrate = value
+        self.baud_history.append(value)
 
     @property
     def in_waiting(self):

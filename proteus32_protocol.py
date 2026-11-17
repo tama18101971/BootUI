@@ -51,6 +51,10 @@ MAX_RETRIES = 3
 TIMEOUT_ERASE = 10.0
 TIMEOUT_CMD = 3.0
 
+SWIO_BAUD = 8_000_000
+SWIO_BIT_ONE = b"\xFF"
+SWIO_BIT_ZERO = b"\xF0"
+
 
 def make_packet(cmd, addr=FLASH_BASE, data=None):
     """Build a request frame per TZ 3.5.1: AA 55 CMD LEN PAYLOAD CKL CKH 55 AA.
@@ -235,6 +239,73 @@ def probe_protocol_v2(ser, timeout=TIMEOUT_CMD):
     ser.write(make_packet(CMD_IAP_READ, addr=FLASH_BASE))
     ser.flush()
     return wait_read_response(ser, timeout=timeout)
+
+
+def _encode_swio_write(addr: int, data: int) -> bytes:
+    """Encode one 41-bit WCH SWIO write as UART bytes at 8 Mbaud.
+
+    Each bit is represented by one UART 8N1 byte: 0xFF for a SWIO high bit
+    and 0xF0 for a SWIO low bit. Frame fields are sent most-significant bit
+    first: start, 7-bit address, write flag, then 32-bit data.
+    """
+    if not 0 <= addr <= 0x7F:
+        raise ValueError("SWIO address must fit in 7 bits")
+    if not 0 <= data <= 0xFFFFFFFF:
+        raise ValueError("SWIO data must fit in 32 bits")
+
+    bits = [1]
+    bits.extend((addr >> shift) & 1 for shift in range(6, -1, -1))
+    bits.append(1)
+    bits.extend((data >> shift) & 1 for shift in range(31, -1, -1))
+    return bytes(SWIO_BIT_ONE[0] if bit else SWIO_BIT_ZERO[0] for bit in bits)
+
+
+def swio_hardware_reset(ser, app_baud: int) -> bool:
+    """Reset the CH32V003 through SWIO, restoring the UART application rate."""
+    try:
+        ser.baudrate = SWIO_BAUD
+    except (serial.SerialException, ValueError, OSError):
+        return False
+
+    try:
+        try:
+            for addr, data in (
+                (0x7E, 0x5AA50400),  # SHDWCFGR
+                (0x7D, 0x5AA50400),  # CFGR
+                (0x10, 0x00000001),  # DMACTIVE = 1
+            ):
+                ser.write(_encode_swio_write(addr, data))
+                ser.flush()
+            time.sleep(0.002)
+
+            ser.write(_encode_swio_write(0x10, 0x00000003))  # NDMRESET = 1
+            ser.flush()
+            time.sleep(0.005)
+
+            ser.write(_encode_swio_write(0x10, 0x00000001))  # NDMRESET = 0
+            ser.flush()
+        finally:
+            ser.baudrate = app_baud
+    except (serial.SerialException, ValueError, OSError):
+        return False
+
+    time.sleep(0.015)  # allow reset and USART1_CFG() to finish
+    try:
+        ser.reset_input_buffer()
+    except (serial.SerialException, ValueError, OSError):
+        return False
+    return True
+
+
+def connect_bootloader_v2(ser, app_baud: int = 460800, timeout: float = TIMEOUT_CMD):
+    """Probe an active v2 bootloader, then use SWIO reset and retry if needed."""
+    data, err = probe_protocol_v2(ser, timeout=0.08)
+    if data is not None:
+        return data, None
+
+    if not swio_hardware_reset(ser, app_baud):
+        return None, "не удалось выполнить SWIO-сброс на 8 Мбод"
+    return probe_protocol_v2(ser, timeout=timeout)
 
 
 def open_port(port, baudrate):

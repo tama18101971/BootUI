@@ -63,6 +63,7 @@ from proteus32_protocol import (
     TIMEOUT_ERASE,
     make_packet,
     open_port,
+    connect_bootloader_v2,
     probe_protocol_v2,
     send_end_best_effort,
     send_packet,
@@ -89,8 +90,9 @@ def fail_no_v2(err):
     print("FAILED")
     print(
         "Загрузчик не подтвердил протокол rev 2 (READ 0x84): %s\n"
-        "Проверьте: устройство в IAP-режиме (питание при зажатой кнопке),\n"
-        "проводку PD5/PD6 и скорость 460800.\n"
+        "Проверьте GND, RX (PD6), TX (PD5) и скорость 460800. Для автосброса\n"
+        "соедините TX USB-UART с SWIO (PD1) через резистор 1 кОм; вручную\n"
+        "можно зажать PC3 и подать питание.\n"
         "Если на плате загрузчик rev 1 — обновите его через WCH-Link:\n"
         "ERASE/END этого скрипта на rev 1 повреждают настройки WL_FLASH."
         % (err or "нет ответа")
@@ -105,8 +107,9 @@ def fail_with_hint(last_status):
     else:
         print(
             "Ответа от загрузчика нет.\n"
-            "Проверьте: устройство в IAP-режиме (питание при зажатой кнопке),\n"
-            "проводку PD5/PD6 и скорость 460800."
+            "Проверьте GND, RX (PD6), TX (PD5) и скорость 460800. Для автосброса\n"
+            "соедините TX USB-UART с SWIO (PD1) через резистор 1 кОм; вручную\n"
+            "можно зажать PC3 и подать питание."
         )
     return 1
 
@@ -145,7 +148,7 @@ def cmd_write(port, filepath, baudrate, do_verify):
 
         # ---- 0. Protocol probe (READ exists only in rev 2) ----
         print("▶ Checking bootloader revision...".ljust(40), end="", flush=True)
-        probe_data, probe_err = probe_protocol_v2(ser)
+        probe_data, probe_err = connect_bootloader_v2(ser, baudrate)
         if probe_data is None:
             return fail_no_v2(probe_err)
         print("OK (rev 2)")
@@ -251,7 +254,7 @@ def cmd_erase_only(port, baudrate):
         ser.reset_input_buffer()
         ser.reset_output_buffer()
         print("▶ Checking bootloader revision...".ljust(40), end="", flush=True)
-        probe_data, probe_err = probe_protocol_v2(ser)
+        probe_data, probe_err = connect_bootloader_v2(ser, baudrate)
         if probe_data is None:
             return fail_no_v2(probe_err)
         print("OK (rev 2)")
@@ -292,6 +295,12 @@ def cmd_dump(port, baudrate, filepath, addr, length):
         ser.reset_input_buffer()
         ser.reset_output_buffer()
 
+        print("▶ Checking bootloader revision...".ljust(40), end="", flush=True)
+        probe_data, probe_err = connect_bootloader_v2(ser, baudrate)
+        if probe_data is None:
+            return fail_no_v2(probe_err)
+        print("OK (rev 2)")
+
         out = bytearray()
         for a in range(addr, addr + length, BLOCK_SIZE):
             packet = make_packet(CMD_IAP_READ, addr=a)
@@ -318,7 +327,7 @@ def cmd_go(port, baudrate):
         ser.reset_input_buffer()
         ser.reset_output_buffer()
         print("▶ Checking bootloader revision...".ljust(40), end="", flush=True)
-        probe_data, probe_err = probe_protocol_v2(ser)
+        probe_data, probe_err = connect_bootloader_v2(ser, baudrate)
         if probe_data is None:
             return fail_no_v2(probe_err)
         print("OK (rev 2)")
