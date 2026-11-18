@@ -52,8 +52,8 @@ TIMEOUT_ERASE = 10.0
 TIMEOUT_CMD = 3.0
 
 SWIO_BAUD = 8_000_000
-SWIO_BIT_ONE = b"\xFF"
-SWIO_BIT_ZERO = b"\xF0"
+SWIO_BIT_ONE = 0xFE
+SWIO_BIT_ZERO = 0xC0
 
 
 def make_packet(cmd, addr=FLASH_BASE, data=None):
@@ -155,6 +155,9 @@ def wait_read_response(ser, timeout=TIMEOUT_CMD):
     if len(buf) < min_len:
         return None, "неполный кадр READ (получено %d байт)" % len(buf)
 
+    if buf[:4] != bytes([SYNC_HEAD1, SYNC_HEAD2, CMD_IAP_READ, 0]):
+        return None, "неверный заголовок кадра READ"
+
     for skip in (0, 4):                # 0 = no echo, 4 = addr echo before data
         if len(buf) < 4 + skip + BLOCK_SIZE + 4:
             continue
@@ -165,8 +168,6 @@ def wait_read_response(ser, timeout=TIMEOUT_CMD):
         if (buf[ck_off] == (ck & 0xFF) and buf[ck_off + 1] == ((ck >> 8) & 0xFF)
                 and tail == bytes([SYNC_HEAD2, SYNC_HEAD1])):
             return bytes(data), None
-        if buf[0] != SYNC_HEAD1 or buf[1] != SYNC_HEAD2 or buf[2] != CMD_IAP_READ or buf[3] != 0x00:
-            return None, "неверный заголовок кадра READ"
     return None, "контрольная сумма READ не совпадает"
 
 
@@ -244,8 +245,8 @@ def probe_protocol_v2(ser, timeout=TIMEOUT_CMD):
 def _encode_swio_write(addr: int, data: int) -> bytes:
     """Encode one 41-bit WCH SWIO write as UART bytes at 8 Mbaud.
 
-    Each bit is represented by one UART 8N1 byte: 0xFF for a SWIO high bit
-    and 0xF0 for a SWIO low bit. Frame fields are sent most-significant bit
+    At 8 Mbaud one 8N1 character holds the line low for 250 ns (one)
+    or 875 ns (zero). Frame fields are sent most-significant bit
     first: start, 7-bit address, write flag, then 32-bit data.
     """
     if not 0 <= addr <= 0x7F:
@@ -257,7 +258,7 @@ def _encode_swio_write(addr: int, data: int) -> bytes:
     bits.extend((addr >> shift) & 1 for shift in range(6, -1, -1))
     bits.append(1)
     bits.extend((data >> shift) & 1 for shift in range(31, -1, -1))
-    return bytes(SWIO_BIT_ONE[0] if bit else SWIO_BIT_ZERO[0] for bit in bits)
+    return bytes(SWIO_BIT_ONE if bit else SWIO_BIT_ZERO for bit in bits)
 
 
 def swio_hardware_reset(ser, app_baud: int) -> bool:

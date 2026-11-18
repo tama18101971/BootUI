@@ -124,8 +124,7 @@ def test_read_response_bad_checksum():
 
 def test_read_response_bad_header():
     frame = bytearray(read_frame(bytes(64)))
-    frame[2] = 0x85
-    frame[68] ^= 0xFF
+    frame[2] = 0x85  # A valid READ checksum cannot compensate for the wrong command.
     fake = FakeSerial(rx=bytes(frame))
     got, err = proto.wait_read_response(fake, timeout=0.05)
     assert got is None
@@ -216,7 +215,7 @@ def test_probe_rev1_silence():
 def test_encode_swio_write_msb_first():
     encoded = proto._encode_swio_write(0x7E, 0x5AA50400)
     bits = "1" + format(0x7E, "07b") + "1" + format(0x5AA50400, "032b")
-    expected = bytes(0xFF if bit == "1" else 0xF0 for bit in bits)
+    expected = bytes(0xFE if bit == "1" else 0xC0 for bit in bits)
 
     assert len(encoded) == 41
     assert encoded == expected
