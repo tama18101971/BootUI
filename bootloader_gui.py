@@ -40,7 +40,7 @@ from proteus32_protocol import (
     send_packet,
 )
 
-VERSION = "2.2.1"
+VERSION = "2.2.2"
 BOOTLOADER_BAUD = 460800  # The only rate the fixed BRR (0x34 @ HSI 24 MHz) supports
 MAX_LOG_LINES = 2000      # log widget cap; oldest lines are dropped beyond it
 

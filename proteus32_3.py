@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-PROTEUS32 Firmware Programmer — protocol v2.1 (BOOTLOADER_TZ.md v1.0).
+PROTEUS32 Firmware Programmer — protocol rev 2 (BOOTLOADER_TZ.md v1.0).
 
 CLI for the CH32V003 UART bootloader (revision 2, WL_FLASH-safe):
 
@@ -70,7 +70,7 @@ from proteus32_protocol import (
     send_read_packet,
 )
 
-VERSION = "2.1"
+VERSION = "2.2"
 
 
 def check_size(size):
@@ -391,7 +391,7 @@ def main():
     parser.add_argument(
         "--version",
         action="version",
-        version="%(prog)s 2.1 (protocol rev 2, WL_FLASH-safe)",
+        version=f"%(prog)s {VERSION} (protocol rev {PROTOCOL_REV}, WL_FLASH-safe)",
     )
 
     args = parser.parse_args()

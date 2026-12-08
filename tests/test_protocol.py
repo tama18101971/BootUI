@@ -315,6 +315,22 @@ def test_end_timeout_fixed_in_cli(cli_client):
 
 # ---- End-to-end over the mocked serial port ----
 
+def test_bootui_cli_dump_enters_with_break(bootui_cli, tmp_path, monkeypatch):
+    data = bytes(range(64))
+    fake = FakeSerial([b"", read_frame(bytes(64)), read_frame(data)])
+    monkeypatch.setattr(bootui_cli, "open_port", lambda port, baud: fake)
+    out = tmp_path / "dump.bin"
+    monkeypatch.setattr(
+        "sys.argv",
+        ["proteus32_3.py", "COM5", "--dump", str(out), "--addr", "0x08003F00", "--len", "64"],
+    )
+
+    assert bootui_cli.main() == 0
+    assert fake.breaks == [proto.IAP_BREAK_SECONDS]
+    assert fake.baud_history == [460800]
+    assert fake.writes == [proto.make_packet(proto.CMD_IAP_READ)] * 2 + [READ_VECTOR]
+    assert out.read_bytes() == data
+
 
 def test_cmd_dump_end_to_end(cli_client, tmp_path, monkeypatch):
     data = bytes(range(256))
