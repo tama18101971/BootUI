@@ -122,8 +122,8 @@ def describe_status(status):
     """Human-readable description of an ST status code (or missing response)."""
     if status is None:
         return (
-            "нет ответа от загрузчика (проверьте GND, RX/TX, SWIO (PD1) через 1 кОм "
-            "от TX адаптера или войдите вручную кнопкой PC3 при включении)"
+            "нет ответа от загрузчика (проверьте GND и RX/TX "
+            "или войдите вручную кнопкой PC3 при включении)"
         )
     return ST_DICT.get(status, f"неизвестный статус 0x{status:02X}")
 
@@ -188,7 +188,7 @@ class FlasherWorker(threading.Thread):
             probe_data, probe_err = connect_bootloader_v2(ser, self.baudrate)
             if probe_data is None:
                 self.queue.put(("log", "ERROR", f"Загрузчик rev 2 не ответил: {probe_err}"))
-                self.queue.put(("log", "WARN", "Проверьте GND, RX/TX и SWIO (PD1): TX адаптера подключается к SWIO через 1 кОм."))
+                self.queue.put(("log", "WARN", "Проверьте GND и перекрёстное подключение RX/TX. Для BREAK нужна обновлённая прошивка Proteus32."))
                 self.queue.put(("log", "WARN", "Для ручного входа зажмите PC3 при подаче питания; скорость UART — 460800."))
                 self.queue.put(("log", "WARN", "Если установлен загрузчик rev 1, обновите его через WCH-Link: ERASE/END повреждают WL_FLASH."))
                 return
@@ -892,7 +892,7 @@ class FlasherApp:
             else:
                 self.msg_queue.put(("probe_result", False, None))
                 self.msg_queue.put(("log", "WARN", f"Устройство не отвечает: {probe_err}"))
-                self.msg_queue.put(("log", "INFO", "Для автосброса TX адаптера должен идти на SWIO через 1 кОм; вручную зажмите PC3 при включении."))
+                self.msg_queue.put(("log", "INFO", "Для BREAK нужна обновлённая прошивка Proteus32. Для ручного входа зажмите PC3 при включении."))
         except Exception as e:
             self.msg_queue.put(("probe_result", False, None))
             self.msg_queue.put(("log", "ERROR", f"Не удалось открыть порт {port}: {e}"))

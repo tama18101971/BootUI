@@ -45,6 +45,7 @@ class FakeSerial:
     def __init__(self, responses=None, rx=None, chunk_size=None):
         self.rx = bytearray(rx or b"")
         self.writes = []
+        self.breaks = []
         self.responses = list(responses or [])
         self.chunk_size = chunk_size
         self._baudrate = 460800
@@ -85,6 +86,9 @@ class FakeSerial:
 
     def reset_output_buffer(self):
         pass
+
+    def send_break(self, duration):
+        self.breaks.append(duration)
 
     def flush(self):
         pass

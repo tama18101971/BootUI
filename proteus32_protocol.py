@@ -51,6 +51,8 @@ MAX_RETRIES = 3
 TIMEOUT_ERASE = 10.0
 TIMEOUT_CMD = 3.0
 
+IAP_BREAK_SECONDS = 0.05
+IAP_PROBE_SECONDS = 0.08
 SWIO_BAUD = 8_000_000
 SWIO_BIT_ONE = 0xFE
 SWIO_BIT_ZERO = 0xC0
@@ -299,10 +301,19 @@ def swio_hardware_reset(ser, app_baud: int) -> bool:
 
 
 def connect_bootloader_v2(ser, app_baud: int = 460800, timeout: float = TIMEOUT_CMD):
-    """Probe an active v2 bootloader, then use SWIO reset and retry if needed."""
-    data, err = probe_protocol_v2(ser, timeout=0.08)
+    """Probe IAP, request BOOT with BREAK, then fall back to SWIO."""
+    data, err = probe_protocol_v2(ser, timeout=IAP_PROBE_SECONDS)
     if data is not None:
         return data, None
+
+    try:
+        ser.send_break(IAP_BREAK_SECONDS)
+    except (serial.SerialException, ValueError, OSError):
+        pass
+    else:
+        data, err = probe_protocol_v2(ser, timeout=IAP_PROBE_SECONDS)
+        if data is not None:
+            return data, None
 
     if not swio_hardware_reset(ser, app_baud):
         return None, "не удалось выполнить SWIO-сброс на 8 Мбод"

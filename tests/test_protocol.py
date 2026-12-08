@@ -232,10 +232,20 @@ def test_connect_bootloader_v2_already_in_iap():
     assert fake.writes == [proto.make_packet(proto.CMD_IAP_READ, addr=proto.FLASH_BASE)]
 
 
+def test_connect_bootloader_v2_enters_with_break():
+    data = bytes(range(64))
+    fake = FakeSerial([b"", read_frame(data)])
+
+    assert proto.connect_bootloader_v2(fake) == (data, None)
+    assert fake.breaks == [0.05]
+    assert fake.baud_history == [460800]
+    assert fake.writes == [proto.make_packet(proto.CMD_IAP_READ)] * 2
+
+
 def test_connect_bootloader_v2_resets_over_swio(monkeypatch):
     reset_frame_count = 5
     data = bytes(range(64))
-    fake = FakeSerial([b""] * (1 + reset_frame_count) + [read_frame(data)])
+    fake = FakeSerial([b""] * (2 + reset_frame_count) + [read_frame(data)])
     delays = []
     monkeypatch.setattr(proto.time, "sleep", delays.append)
 
@@ -245,14 +255,14 @@ def test_connect_bootloader_v2_resets_over_swio(monkeypatch):
     assert got == data
     assert fake.baud_history == [460800, proto.SWIO_BAUD, 460800]
     assert fake.writes[0] == proto.make_packet(proto.CMD_IAP_READ, addr=proto.FLASH_BASE)
-    assert fake.writes[1:6] == [
+    assert fake.writes[2:7] == [
         proto._encode_swio_write(0x7E, 0x5AA50400),
         proto._encode_swio_write(0x7D, 0x5AA50400),
         proto._encode_swio_write(0x10, 0x00000001),
         proto._encode_swio_write(0x10, 0x00000003),
         proto._encode_swio_write(0x10, 0x00000001),
     ]
-    assert fake.writes[6] == proto.make_packet(proto.CMD_IAP_READ, addr=proto.FLASH_BASE)
+    assert fake.writes[7] == proto.make_packet(proto.CMD_IAP_READ, addr=proto.FLASH_BASE)
     assert delays[-3:] == [0.002, 0.005, 0.015]
 
 
@@ -272,7 +282,7 @@ def test_connect_bootloader_v2_unsupported_swio_baud():
     assert data is None
     assert "SWIO" in err
     assert fake.baud_history == [460800]
-    assert len(fake.writes) == 1
+    assert len(fake.writes) == 2
 
 
 # ---- Both CLI clients share the module protocol ----
