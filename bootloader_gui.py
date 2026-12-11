@@ -23,19 +23,18 @@ except ImportError:
 
 from proteus32_protocol import (
     BLOCK_SIZE,
-    CMD_IAP_ERASE,
-    CMD_IAP_PROM,
-    CMD_IAP_VERIFY,
-    FLASH_BASE,
     MAX_FLASH_SIZE,
     PROTOCOL_REV,
     ST_DICT,
     ST_ERR_VERIFY,
-    TIMEOUT_ERASE,
+    ProgressNonce,
     connect_bootloader_v2,
+    flash_image,
     make_packet,
+    new_session_id,
     open_port,
     probe_protocol_v2,
+    probe_progress_support,
     send_end_best_effort,
     send_packet,
 )
@@ -199,93 +198,64 @@ class FlasherWorker(threading.Thread):
                 self.queue.put(("log", "WARN", "Операция отменена пользователем."))
                 return
 
-            # Phase 2: Erase
-            self.queue.put(("phase", "Очистка памяти чипа...", 2, 4))
-            self.queue.put(("progress", 10, "Стирание Flash..."))
-            self.queue.put(("log", "INFO", "Стирание области приложения (WL_FLASH защищена)..."))
+            nonces = ProgressNonce()
+            progress_supported, _progress, _error = probe_progress_support(ser, nonces)
+            self.queue.put(("log", "INFO", "GET_PROGRESS доступен." if progress_supported else "Режим Rev 2: READ-барьеры при потере ACK."))
+            session_id = new_session_id()
+            phase_started = {"program": time.time(), "verify": time.time()}
 
-            erase_start = time.time()
-            ok, status = send_packet(ser, make_packet(CMD_IAP_ERASE), timeout=TIMEOUT_ERASE)
+            def on_stage(stage):
+                if stage == "erase":
+                    self.queue.put(("phase", "Очистка памяти чипа...", 2, 4))
+                    self.queue.put(("progress", 10, "Стирание Flash..."))
+                    self.queue.put(("log", "INFO", "Стирание области приложения (WL_FLASH защищена)..."))
+                elif stage == "program":
+                    phase_started["program"] = time.time()
+                    self.queue.put(("phase", f"Запись блоков памяти (0/{blocks})...", 3, 4))
+                    self.queue.put(("log", "INFO", f"Запись {blocks} блоков..."))
+                elif stage == "verify":
+                    phase_started["verify"] = time.time()
+                    self.queue.put(("phase", f"Верификация данных (0/{blocks})...", 4, 4))
+                    self.queue.put(("log", "INFO", f"Проверка целостности {blocks} блоков..."))
+
+            def on_progress(stage, completed, total):
+                if stage == "restart":
+                    self.queue.put(("log", "WARN", "Потерян ACK Rev 2: сессия перезапущена с блока 0."))
+                    self.queue.put(("progress", 10, "Повторная запись с блока 0..."))
+                elif stage == "program":
+                    elapsed = time.time() - phase_started["program"]
+                    speed = completed * BLOCK_SIZE / elapsed / 1024 if elapsed > 0 else 0
+                    pct = 15 + int((completed / total) * 45)
+                    self.queue.put(("progress", pct, f"Запись: блок {completed}/{total} ({speed:.1f} КиБ/с)"))
+                    self.queue.put(("phase", f"Запись блоков: {completed}/{total}", 3, 4))
+                elif stage == "verify":
+                    pct = 60 + int((completed / total) * 35)
+                    self.queue.put(("progress", pct, f"Проверка: блок {completed}/{total}"))
+                    self.queue.put(("phase", f"Проверка блоков: {completed}/{total}", 4, 4))
+
+            ok, status, error, failed_stage, failed_block = flash_image(
+                ser, data, True, session_id, progress_supported, nonces,
+                abort_check=self.abort_event.is_set,
+                on_progress=on_progress, on_stage=on_stage,
+            )
             if not ok:
-                self.queue.put(("log", "ERROR", f"Ошибка стирания: {describe_status(status)}"))
+                if failed_stage == "cancelled":
+                    self.queue.put(("log", "WARN", "Операция отменена пользователем."))
+                elif failed_stage == "verify" and status == ST_ERR_VERIFY:
+                    self.queue.put(("log", "ERROR", f"Несовпадение данных в блоке {failed_block} (смещение 0x{failed_block * BLOCK_SIZE:08X})! Flash отличается от файла."))
+                else:
+                    offset = failed_block * BLOCK_SIZE if failed_block is not None else 0
+                    self.queue.put(("log", "ERROR", f"{failed_stage}: {error or describe_status(status)} (смещение 0x{offset:08X})"))
                 return
-            self.queue.put(("log", "OK", f"Память успешно очищена ({time.time() - erase_start:.2f} с)"))
+            self.queue.put(("log", "OK", "Запись и верификация завершены."))
 
             if self.abort_event.is_set():
-                self.queue.put(("log", "WARN", "Операция отменена пользователем."))
+                self.queue.put(("log", "WARN", "Операция отменена перед END; приложение не запускается."))
                 return
-
-            # Phase 3: Programming
-            self.queue.put(("phase", f"Запись блоков памяти (0/{blocks})...", 3, 4))
-            self.queue.put(("log", "INFO", f"Запись {blocks} блоков..."))
-            prog_start = time.time()
-
-            for idx in range(blocks):
-                if self.abort_event.is_set():
-                    self.queue.put(("log", "WARN", "Запись прервана пользователем!"))
-                    return
-                offset = idx * BLOCK_SIZE
-                ok, status = send_packet(
-                    ser,
-                    make_packet(CMD_IAP_PROM, data=data[offset:offset + BLOCK_SIZE]),
-                )
-                if not ok:
-                    self.queue.put((
-                        "log", "ERROR",
-                        f"Ошибка записи блока {idx} (0x{offset:08X}): {describe_status(status)}"
-                    ))
-                    return
-
-                pct = 15 + int(((idx + 1) / blocks) * 45)  # 15%..60%
-                elapsed = time.time() - prog_start
-                speed = ((idx + 1) * BLOCK_SIZE) / elapsed / 1024 if elapsed > 0 else 0
-                detail = f"Запись: блок {idx + 1}/{blocks} ({speed:.1f} КиБ/с)"
-                self.queue.put(("progress", pct, detail))
-                self.queue.put(("phase", f"Запись блоков: {idx + 1}/{blocks}", 3, 4))
-
-            prog_time = time.time() - prog_start
-            self.queue.put(("log", "OK", f"Запись завершена за {prog_time:.2f} с"))
-
-            # Phase 4: Verify
-            self.queue.put(("phase", f"Верификация данных (0/{blocks})...", 4, 4))
-            self.queue.put(("log", "INFO", f"Проверка целостности {blocks} блоков..."))
-            verify_start = time.time()
-
-            for idx in range(blocks):
-                if self.abort_event.is_set():
-                    self.queue.put(("log", "WARN", "Верификация прервана пользователем!"))
-                    return
-                offset = idx * BLOCK_SIZE
-                ok, status = send_packet(
-                    ser,
-                    make_packet(
-                        CMD_IAP_VERIFY,
-                        addr=FLASH_BASE + offset,
-                        data=data[offset:offset + BLOCK_SIZE],
-                    ),
-                )
-                if not ok:
-                    if status == ST_ERR_VERIFY:
-                        self.queue.put((
-                            "log", "ERROR",
-                            f"Несовпадение данных в блоке {idx} (смещение 0x{offset:08X})! Flash отличается от файла."
-                        ))
-                    else:
-                        self.queue.put((
-                            "log", "ERROR",
-                            f"Ошибка верификации (0x{offset:08X}): {describe_status(status)}"
-                        ))
-                    return
-
-                pct = 60 + int(((idx + 1) / blocks) * 35)  # 60%..95%
-                detail = f"Проверка: блок {idx + 1}/{blocks}"
-                self.queue.put(("progress", pct, detail))
-                self.queue.put(("phase", f"Проверка блоков: {idx + 1}/{blocks}", 4, 4))
-
-            verify_time = time.time() - verify_start
-            self.queue.put(("log", "OK", f"Верификация пройдена успешно ({verify_time:.2f} с)"))
-
             # Phase 5: Start user application (END command)
+            if self.abort_event.is_set():
+                self.queue.put(("log", "WARN", "Операция отменена перед END; приложение не запускается."))
+                return
             self.queue.put(("progress", 97, "Запуск пользовательской программы..."))
             self.queue.put(("log", "INFO", "Отправка команды запуска приложения..."))
             ok, _status = send_end_best_effort(ser)

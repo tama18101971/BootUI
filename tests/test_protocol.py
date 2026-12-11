@@ -377,8 +377,10 @@ def test_cmd_dump_rejects_bad_args(cli_client, tmp_path, monkeypatch):
 
 
 def test_cmd_write_full_cycle_vectors(cli_client, tmp_path, monkeypatch):
+    from test_progress_recovery import FlashModel
+
     fw = b"\xFF" * 128
-    fake = FakeSerial([read_frame(bytes(64)), ACK, ACK, ACK, ACK, ACK, ACK])
+    fake = FlashModel()
     monkeypatch.setattr(cli_client, "open_port", lambda port, baud: fake)
     fw_path = tmp_path / "fw.bin"
     fw_path.write_bytes(fw)
@@ -387,14 +389,17 @@ def test_cmd_write_full_cycle_vectors(cli_client, tmp_path, monkeypatch):
 
     assert rc == 0
     assert fake.writes[0] == cli_client.make_packet(cli_client.CMD_IAP_READ, addr=cli_client.FLASH_BASE)
-    assert fake.writes[1] == ERASE_VECTOR
-    assert fake.writes[2] == PROM_VECTOR
-    assert fake.writes[3] == PROM_VECTOR
-    assert fake.writes[4] == VERIFY_VECTOR
-    assert fake.writes[5] == cli_client.make_packet(
+    assert fake.writes[1][2:4] == bytes([cli_client.CMD_IAP_PROGRESS, 4])
+    assert fake.writes[2][2] == cli_client.CMD_IAP_ERASE
+    assert fake.writes[3][2:4] == bytes([cli_client.CMD_IAP_PROGRESS, 4])
+    assert fake.writes[4] == PROM_VECTOR
+    assert fake.writes[5] == PROM_VECTOR
+    assert fake.writes[6] == VERIFY_VECTOR
+    assert fake.writes[7] == cli_client.make_packet(
         cli_client.CMD_IAP_VERIFY, addr=cli_client.FLASH_BASE + 64, data=b"\xFF" * 64
     )
-    assert fake.writes[6] == END_VECTOR
+    assert fake.writes[8][2:4] == bytes([cli_client.CMD_IAP_PROGRESS, 4])
+    assert fake.writes[9] == END_VECTOR
 
 
 def test_cmd_write_rejects_empty_firmware(cli_client, tmp_path, monkeypatch):
@@ -427,6 +432,8 @@ def test_gui_uses_shared_protocol():
     assert bootloader_gui.send_packet is proto.send_packet
     assert bootloader_gui.send_end_best_effort is proto.send_end_best_effort
     assert bootloader_gui.probe_protocol_v2 is proto.probe_protocol_v2
+    assert bootloader_gui.connect_bootloader_v2 is proto.connect_bootloader_v2
+    assert bootloader_gui.flash_image is proto.flash_image
     assert bootloader_gui.open_port is proto.open_port
     assert bootloader_gui.BOOTLOADER_BAUD == 460800
     assert bootloader_gui.PROTOCOL_REV == proto.PROTOCOL_REV

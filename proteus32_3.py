@@ -39,6 +39,8 @@ except ImportError:
                     return False
                 def update(self, _n=1):
                     pass
+                def reset(self, total=None):
+                    pass
                 def close(self):
                     pass
             return _NullCtx()
@@ -51,6 +53,7 @@ from proteus32_protocol import (
     CMD_IAP_END,
     CMD_IAP_ERASE,
     CMD_IAP_PROM,
+    CMD_IAP_PROGRESS,
     CMD_IAP_READ,
     CMD_IAP_VERIFY,
     FLASH_BASE,
@@ -61,13 +64,19 @@ from proteus32_protocol import (
     ST_ERR_RANGE,
     ST_ERR_VERIFY,
     TIMEOUT_ERASE,
+    ProgressNonce,
+    erase_session,
+    flash_image,
     make_packet,
+    new_session_id,
     open_port,
     connect_bootloader_v2,
     probe_protocol_v2,
+    probe_progress_support,
     send_end_best_effort,
     send_packet,
     send_read_packet,
+    wait_read_response,
 )
 
 VERSION = "2.2"
@@ -153,17 +162,15 @@ def cmd_write(port, filepath, baudrate, do_verify):
             return fail_no_v2(probe_err)
         print("OK (rev 2)")
 
-        # ---- 1. ERASE (timeout 10 s, ~1 s of real erase) ----
-        stage_start = time.time()
-        print("▶ Erasing app area...".ljust(40), end="", flush=True)
-        ok, status = send_packet(ser, make_packet(CMD_IAP_ERASE), timeout=TIMEOUT_ERASE)
-        if not ok:
-            return fail_with_hint(status)
-        print("OK (%.0f ms)" % ((time.time() - stage_start) * 1000))
-        print()
+        session_id = new_session_id()
+        nonces = ProgressNonce()
+        progress_supported, _progress, _error = probe_progress_support(ser, nonces)
+        if progress_supported:
+            print("▶ GET_PROGRESS supported")
+        else:
+            print("▶ Rev 2 legacy mode, READ barriers enabled")
 
-        # ---- 2. PROGRAM (64-B blocks, padded) ----
-        print("▶ Programming\n")
+        # ---- 2. PROGRAM / VERIFY ----
         try:
             pbar = tqdm(
                 total=len(data),
@@ -178,47 +185,46 @@ def cmd_write(port, filepath, baudrate, do_verify):
         except Exception:
             pbar = None
 
-        ret = 1
-        for offset in range(0, len(data), BLOCK_SIZE):
-            chunk = data[offset:offset + BLOCK_SIZE]
-            packet = make_packet(CMD_IAP_PROM, data=chunk)
-            ok, status = send_packet(ser, packet)
-            if not ok:
-                if pbar is not None:
-                    pbar.close()
-                print("\n✗ Programming failed at offset 0x%08X" % offset)
-                return fail_with_hint(status)
-            if pbar is not None:
+        def on_stage(stage):
+            if stage == "erase":
+                print("▶ Erasing app area...".ljust(40), end="", flush=True)
+            elif stage == "program":
+                print("▶ Programming\n")
+            elif stage == "verify":
+                print("▶ Verifying...".ljust(40), end="", flush=True)
+
+        def on_progress(stage, completed, _total):
+            if stage == "program" and pbar is not None:
+                if completed == 1:
+                    pbar.reset()
                 pbar.update(BLOCK_SIZE)
+            elif stage == "restart":
+                print("\n⚠ Rev 2 legacy: restarting from block 0 after a lost ACK")
+                if pbar is not None:
+                    pbar.reset()
 
-        if pbar is not None:
-            pbar.close()
-        print()
-
-        # ---- 3. VERIFY (real transfer of the same padded image) ----
-        if do_verify:
-            print("▶ Verifying...".ljust(40), end="", flush=True)
-            vstart = time.time()
-            for idx in range(blocks):
-                offset = idx * BLOCK_SIZE
-                addr_stub = FLASH_BASE + offset
-                packet = make_packet(CMD_IAP_VERIFY, addr=addr_stub, data=data[offset:offset + BLOCK_SIZE])
-                ok, status = send_packet(ser, packet)
-                if not ok:
-                    if status == ST_ERR_VERIFY:
-                        print(
-                            "\n✗ VERIFY mismatch at block %d (offset 0x%08X).\n"
-                            "Flash on the device differs from the firmware image."
-                            % (idx, offset)
-                        )
-                    elif status == ST_ERR_RANGE:
-                        print("\n✗ VERIFY out of range at offset 0x%08X" % offset)
-                    else:
-                        print("\n✗ VERIFY failed at offset 0x%08X" % offset)
-                    return 1
-            print("OK (%.0f ms)" % ((time.time() - vstart) * 1000))
-        else:
-            print("▶ Verify".ljust(40), end="", flush=True)
+        try:
+            ok, status, error, failed_stage, failed_block = flash_image(
+                ser, data, do_verify, session_id, progress_supported, nonces,
+                on_progress=on_progress, on_stage=on_stage,
+            )
+        finally:
+            if pbar is not None:
+                pbar.close()
+        if not ok:
+            if failed_stage == "verify" and status == ST_ERR_VERIFY:
+                print("\n✗ VERIFY mismatch at block %d (offset 0x%08X)." % (
+                    failed_block, failed_block * BLOCK_SIZE,
+                ))
+            elif failed_stage in ("program", "verify") and failed_block is not None:
+                print("\n✗ %s failed at offset 0x%08X" % (
+                    failed_stage.capitalize(), failed_block * BLOCK_SIZE,
+                ))
+            if error:
+                print("\n✗ %s" % error)
+            return fail_with_hint(status)
+        if not do_verify:
+            print("▶ Verify".ljust(40), end="")
             print("SKIPPED (--no-verify)")
 
         # ---- 4. END (best-effort ACK: the device may already run the app) ----
@@ -259,8 +265,13 @@ def cmd_erase_only(port, baudrate):
             return fail_no_v2(probe_err)
         print("OK (rev 2)")
         print("▶ Erasing app area (WL_FLASH untouched)...".ljust(40), end="", flush=True)
-        ok, status = send_packet(ser, make_packet(CMD_IAP_ERASE), timeout=TIMEOUT_ERASE)
+        session_id = new_session_id()
+        nonces = ProgressNonce()
+        progress_supported, _progress, _error = probe_progress_support(ser, nonces)
+        ok, status, error = erase_session(ser, session_id, progress_supported, nonces)
         if not ok:
+            if error:
+                print("\n✗ %s" % error)
             return fail_with_hint(status)
         print("OK")
         send_end_best_effort(ser)

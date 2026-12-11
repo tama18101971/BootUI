@@ -14,6 +14,7 @@ not supported there, and its END writes the magic word 0x5AA55AA5
 (WL damage). Keep clients and bootloader in lockstep.
 """
 
+import secrets
 import struct
 import time
 
@@ -29,6 +30,7 @@ CMD_IAP_ERASE  = 0x81
 CMD_IAP_VERIFY = 0x82
 CMD_IAP_END    = 0x83
 CMD_IAP_READ   = 0x84
+CMD_IAP_PROGRESS = 0x85
 
 ST_OK         = 0x00
 ST_ERR        = 0x01
@@ -50,6 +52,9 @@ MAX_RETRIES = 3
 
 TIMEOUT_ERASE = 10.0
 TIMEOUT_CMD = 3.0
+TIMEOUT_PROGRESS = 0.25
+MAX_PAGE_RETRIES = 2
+MAX_SESSION_RESTARTS = 1
 
 IAP_BREAK_SECONDS = 0.05
 IAP_PROBE_SECONDS = 0.08
@@ -65,6 +70,7 @@ def make_packet(cmd, addr=FLASH_BASE, data=None):
                END carries nothing (per spec vector AA 55 83 00 83 00 55 AA).
     VERIFY:    LEN=0x40, payload = 4 addr-stub bytes + 64 expected bytes.
     READ:      LEN=4, payload = addr, u32 LE.
+    GET_PROGRESS: LEN=4, payload = nonce, u32 LE.
     PROM:      LEN=0x40, payload = 64 data bytes.
     """
     if cmd == CMD_IAP_ERASE:
@@ -79,6 +85,9 @@ def make_packet(cmd, addr=FLASH_BASE, data=None):
         payload = bytearray([cmd, 0x40])
         payload += struct.pack("<I", addr)
     elif cmd == CMD_IAP_READ:
+        payload = bytearray([cmd, 4])
+        payload += struct.pack("<I", addr)
+    elif cmd == CMD_IAP_PROGRESS:
         payload = bytearray([cmd, 4])
         payload += struct.pack("<I", addr)
     else:
@@ -130,47 +139,142 @@ def wait_response(ser, timeout=TIMEOUT_CMD):
     return bytes(buf)
 
 
-def wait_read_response(ser, timeout=TIMEOUT_CMD):
-    """Read a READ frame: AA 55 84 00 <64B> CKL CKH 55 AA (72 bytes).
+def _check_data_frame(frame, cmd, nonce=None):
+    """Validate a READ/GET_PROGRESS data frame and return its payload."""
+    if len(frame) < 4 + BLOCK_SIZE + 4:
+        return None
+    if frame[:4] != bytes([SYNC_HEAD1, SYNC_HEAD2, cmd, 0]):
+        return None
 
-    Tolerates the variant with a 4-byte address echo before the data
-    (76 bytes total, as flashed on some benches): the layout is detected
-    by checksum validation. Returns (data, None) on success,
-    (None, error_message) otherwise.
+    skips = (0, 4) if cmd == CMD_IAP_READ else (0,)
+    for skip in skips:
+        if len(frame) < 4 + skip + BLOCK_SIZE + 4:
+            continue
+        data = frame[4 + skip:4 + skip + BLOCK_SIZE]
+        checksum_offset = 4 + skip + BLOCK_SIZE
+        checksum = (cmd + sum(data)) & 0xFFFF
+        if (frame[checksum_offset] != (checksum & 0xFF)
+                or frame[checksum_offset + 1] != (checksum >> 8)
+                or frame[checksum_offset + 2:checksum_offset + 4] != bytes([SYNC_HEAD2, SYNC_HEAD1])):
+            continue
+        if cmd == CMD_IAP_PROGRESS:
+            reply_nonce, session_id, prom_count, verify_count = struct.unpack_from("<IIBB", data)
+            max_pages = MAX_FLASH_SIZE // BLOCK_SIZE
+            if reply_nonce != nonce or prom_count > max_pages or verify_count > max_pages:
+                continue
+            if any(data[10:]):
+                continue
+            return (reply_nonce, session_id, prom_count, verify_count)
+        return bytes(data)
+    return None
+
+
+def _wait_data_response(ser, cmd, timeout=TIMEOUT_CMD, nonce=None):
+    """Scan UART frames until a valid READ or matching progress reply arrives.
+
+    Base ACK/ERR frames and responses for other requests are discarded. This
+    drains delayed ACKs ahead of the ordered response to the barrier/query.
     """
-    min_len = 4 + BLOCK_SIZE + 4       # header + data + CK + tail = 72
-    max_len = min_len + 4              # room for an eventual addr echo
-    tail = bytes([SYNC_HEAD2, SYNC_HEAD1])
+    frame_len = 4 + BLOCK_SIZE + 4
     buf = bytearray()
     deadline = time.time() + timeout
+    bad_header = False
+    bad_checksum = False
     while time.time() < deadline:
         if ser.in_waiting:
-            buf += ser.read(min(ser.in_waiting, max_len - len(buf)))
-            if len(buf) >= max_len:
+            buf += ser.read(min(ser.in_waiting, 256))
+
+        while buf:
+            sync = buf.find(bytes([SYNC_HEAD1, SYNC_HEAD2]))
+            if sync < 0:
+                buf[:] = bytes([SYNC_HEAD1]) if buf[-1] == SYNC_HEAD1 else b""
                 break
-            # Stop only on a complete frame candidate: breaking at min_len
-            # could truncate the 76-byte echo variant on a split USB-serial
-            # read, burning all retries on a mis-timed split.
-            if len(buf) >= min_len and buf[-2:] == tail:
+            if sync:
+                del buf[:sync]
+            if len(buf) < 4:
                 break
+
+            response_cmd = buf[2]
+            if response_cmd == 0:
+                if len(buf) < 6:
+                    break
+                _, status = parse_base_response(buf[:6])
+                if status is not None:
+                    # Preserve the last 0xAA in case it starts the expected
+                    # frame immediately after a truncated ACK.
+                    del buf[:5]
+                    continue
+
+            if response_cmd == cmd:
+                if cmd == CMD_IAP_READ and len(buf) >= frame_len + 4:
+                    payload = _check_data_frame(buf[:frame_len + 4], cmd)
+                    if payload is not None:
+                        del buf[:frame_len + 4]
+                        return payload, None
+                if len(buf) < frame_len:
+                    break
+                payload = _check_data_frame(buf[:frame_len], cmd, nonce=nonce)
+                if payload is not None:
+                    del buf[:frame_len]
+                    return payload, None
+                bad_checksum = True
+                if cmd == CMD_IAP_READ and len(buf) < frame_len + 4:
+                    break
+            else:
+                bad_header = True
+
+            del buf[0]
         time.sleep(0.001)
-    if len(buf) < min_len:
-        return None, "неполный кадр READ (получено %d байт)" % len(buf)
-
-    if buf[:4] != bytes([SYNC_HEAD1, SYNC_HEAD2, CMD_IAP_READ, 0]):
+    if cmd == CMD_IAP_READ and bad_checksum:
+        return None, "контрольная сумма READ не совпадает"
+    if cmd == CMD_IAP_READ and bad_header:
         return None, "неверный заголовок кадра READ"
+    if cmd == CMD_IAP_READ:
+        return None, "неполный кадр READ (получено %d байт)" % len(buf)
+    return None, "неполный или некорректный кадр 0x%02X" % cmd
 
-    for skip in (0, 4):                # 0 = no echo, 4 = addr echo before data
-        if len(buf) < 4 + skip + BLOCK_SIZE + 4:
-            continue
-        data = buf[4 + skip:4 + skip + BLOCK_SIZE]
-        ck = (CMD_IAP_READ + 0x00 + sum(data)) & 0xFFFF
-        ck_off = 4 + skip + BLOCK_SIZE
-        tail = buf[ck_off + 2:ck_off + 4]
-        if (buf[ck_off] == (ck & 0xFF) and buf[ck_off + 1] == ((ck >> 8) & 0xFF)
-                and tail == bytes([SYNC_HEAD2, SYNC_HEAD1])):
-            return bytes(data), None
-    return None, "контрольная сумма READ не совпадает"
+
+def wait_read_response(ser, timeout=TIMEOUT_CMD):
+    """Read a checksummed 64-byte READ response, tolerating split USB reads."""
+    return _wait_data_response(ser, CMD_IAP_READ, timeout=timeout)
+
+
+def wait_progress_response(ser, nonce, timeout=TIMEOUT_PROGRESS):
+    """Wait for a GET_PROGRESS response echoing this request's nonce."""
+    return _wait_data_response(ser, CMD_IAP_PROGRESS, timeout=timeout, nonce=nonce)
+
+
+def new_session_id():
+    """Return a nonzero session identifier distinct from the legacy stub."""
+    session_id = secrets.randbits(32)
+    while session_id in (0, FLASH_BASE):
+        session_id = secrets.randbits(32)
+    return session_id
+
+
+class ProgressNonce:
+    """Generate distinct progress nonces within one host operation."""
+
+    def __init__(self):
+        self.value = secrets.randbits(32)
+
+    def next(self):
+        self.value = (self.value + 1) & 0xFFFFFFFF
+        return self.value
+
+
+def get_progress(ser, nonces, timeout=TIMEOUT_PROGRESS):
+    nonce = nonces.next()
+    ser.write(make_packet(CMD_IAP_PROGRESS, addr=nonce))
+    ser.flush()
+    progress, error = wait_progress_response(ser, nonce, timeout=timeout)
+    return progress, error
+
+
+def probe_progress_support(ser, nonces, timeout=TIMEOUT_PROGRESS):
+    """Detect GET_PROGRESS only from a valid response with the request nonce."""
+    progress, error = get_progress(ser, nonces, timeout=timeout)
+    return progress is not None, progress, error
 
 
 def send_packet(ser, packet, timeout=TIMEOUT_CMD):
@@ -194,6 +298,219 @@ def send_packet(ser, packet, timeout=TIMEOUT_CMD):
             return False, status
 
     return False, None
+
+
+def send_packet_once(ser, packet, timeout=TIMEOUT_CMD):
+    """Send one stateful command without retransmitting it after a timeout."""
+    ser.write(packet)
+    ser.flush()
+    return parse_base_response(wait_response(ser, timeout=timeout))
+
+
+def send_read_barrier(ser, timeout=TIMEOUT_CMD):
+    """Send exactly one READ and drain earlier ACKs before any ERASE."""
+    packet = make_packet(CMD_IAP_READ, addr=FLASH_BASE)
+    ser.write(packet)
+    ser.flush()
+    return wait_read_response(ser, timeout=timeout)
+
+
+def erase_session(ser, session_id, progress_supported, nonces, timeout=TIMEOUT_ERASE, abort_check=None):
+    """Erase once, confirming the new session or barriering every legacy retry."""
+    # Rev 2 ignores the ERASE stub, but preserving its historical value keeps
+    # every legacy-mode request byte-for-byte identical to earlier clients.
+    packet = make_packet(CMD_IAP_ERASE, addr=session_id if progress_supported else FLASH_BASE)
+    if abort_check is not None and abort_check():
+        return False, None, "Операция отменена"
+    if not progress_supported:
+        barrier, error = send_read_barrier(ser)
+        if barrier is None:
+            return False, None, "READ-барьер перед ERASE не пройден: %s" % error
+        if abort_check is not None and abort_check():
+            return False, None, "Операция отменена"
+    ok, status = send_packet_once(ser, packet, timeout=timeout)
+
+    if progress_supported:
+        if status is not None and not ok:
+            return False, status, "ERASE отклонён загрузчиком"
+        progress, error = get_progress(ser, nonces)
+        expected = (session_id, 0, 0)
+        if progress is None:
+            return False, None, "нет достоверного ответа GET_PROGRESS после ERASE: %s" % error
+        if progress[1:] != expected:
+            return False, None, "GET_PROGRESS не подтвердил новую пустую сессию"
+        return True, ST_OK, None
+
+    if ok:
+        return True, status, None
+    if status is not None:
+        return False, status, "ERASE отклонён загрузчиком"
+
+    # Rev 2 has no session ID in its ACK. Require a valid READ response to
+    # drain the old ACK before retrying ERASE, and bound the retry count.
+    barrier, error = send_read_barrier(ser)
+    if barrier is None:
+        return False, None, "READ-барьер перед повторным ERASE не пройден: %s" % error
+    if abort_check is not None and abort_check():
+        return False, None, "Операция отменена"
+    ok, status = send_packet_once(ser, packet, timeout=timeout)
+    if ok:
+        return True, status, None
+    if status is not None:
+        return False, status, "повторный ERASE отклонён загрузчиком"
+    return False, None, "нет ACK ERASE после одного повтора с READ-барьером"
+
+
+def send_page_with_recovery(
+    ser, packet, expected_before, expected_after, session_id, progress_supported,
+    nonces, timeout=TIMEOUT_CMD, abort_check=None,
+):
+    """Send one PROM/VERIFY once, then reconcile timeouts using progress or READ."""
+    attempts = MAX_PAGE_RETRIES + 1 if progress_supported else 1
+    for attempt in range(attempts):
+        if abort_check is not None and abort_check():
+            return False, None, False, "Операция отменена"
+        ok, status = send_packet_once(ser, packet, timeout=timeout)
+        if ok:
+            return True, status, False, None
+        if status is not None:
+            return False, status, False, None
+        if not progress_supported:
+            barrier, error = send_read_barrier(ser)
+            if barrier is None:
+                return False, None, False, "READ-барьер не прошёл: %s" % error
+            return False, None, True, "ACK Rev 2 потерян, требуется ERASE и возврат к блоку 0"
+
+        if abort_check is not None and abort_check():
+            return False, None, False, "Операция отменена"
+        progress, error = get_progress(ser, nonces)
+        if progress is None:
+            return False, None, False, "нет валидного GET_PROGRESS: %s" % error
+        if progress[1] != session_id:
+            return False, None, False, "GET_PROGRESS сообщил другую сессию"
+        counts = progress[2:]
+        if counts == expected_after:
+            return True, ST_OK, False, None
+        if counts != expected_before:
+            return False, None, False, "GET_PROGRESS сообщил неожиданный прогресс"
+        if attempt + 1 == attempts:
+            return False, None, False, "счётчик не продвинулся после ограниченных повторов"
+
+    return False, None, False, "повтор страницы исчерпан"
+
+
+def confirm_progress(ser, session_id, expected_counts, nonces):
+    """Confirm the final extended-protocol session state before END."""
+    progress, error = get_progress(ser, nonces)
+    if progress is None:
+        return False, "нет валидного GET_PROGRESS: %s" % error
+    if progress[1] != session_id:
+        return False, "GET_PROGRESS сообщил другую сессию"
+    if progress[2:] != expected_counts:
+        return False, "GET_PROGRESS не совпадает с итоговыми счётчиками"
+    return True, None
+
+
+def flash_image(
+    ser, data, do_verify, session_id, progress_supported, nonces,
+    abort_check=None, on_progress=None, on_stage=None,
+):
+    """Erase and transfer an image with shared ACK recovery for CLI and GUIs.
+
+    Returns (ok, status, error, stage, block_index). A legacy Rev 2 timeout
+    causes at most one READ-barriered ERASE and a complete restart at block 0.
+    """
+    if not data or len(data) > MAX_FLASH_SIZE or len(data) % BLOCK_SIZE:
+        return False, None, "размер образа должен быть кратен 64 Б и не превышать 16128 Б", "image", None
+    blocks = len(data) // BLOCK_SIZE
+    if on_stage is not None:
+        on_stage("erase")
+    ok, status, error = erase_session(
+        ser, session_id, progress_supported, nonces, abort_check=abort_check,
+    )
+    if not ok:
+        return False, status, error, "erase", None
+
+    session_restarts = 0
+    while True:
+        restart = False
+        if on_stage is not None:
+            on_stage("program")
+        for idx in range(blocks):
+            if abort_check is not None and abort_check():
+                return False, None, "Операция отменена", "cancelled", idx
+            offset = idx * BLOCK_SIZE
+            packet = make_packet(CMD_IAP_PROM, data=data[offset:offset + BLOCK_SIZE])
+            ok, status, restart_required, error = send_page_with_recovery(
+                ser, packet, (idx, 0), (idx + 1, 0), session_id,
+                progress_supported, nonces, abort_check=abort_check,
+            )
+            if restart_required:
+                if session_restarts >= MAX_SESSION_RESTARTS:
+                    return False, None, "лимит перезапуска сессии исчерпан", "program", idx
+                ok, status, error = erase_session(
+                    ser, session_id, progress_supported, nonces,
+                    abort_check=abort_check,
+                )
+                if not ok:
+                    return False, status, error, "erase", idx
+                session_restarts += 1
+                restart = True
+                if on_progress is not None:
+                    on_progress("restart", 0, blocks)
+                break
+            if not ok:
+                return False, status, error, "program", idx
+            if on_progress is not None:
+                on_progress("program", idx + 1, blocks)
+        if restart:
+            continue
+
+        if do_verify:
+            if on_stage is not None:
+                on_stage("verify")
+            for idx in range(blocks):
+                if abort_check is not None and abort_check():
+                    return False, None, "Операция отменена", "cancelled", idx
+                offset = idx * BLOCK_SIZE
+                packet = make_packet(
+                    CMD_IAP_VERIFY,
+                    addr=FLASH_BASE + offset,
+                    data=data[offset:offset + BLOCK_SIZE],
+                )
+                ok, status, restart_required, error = send_page_with_recovery(
+                    ser, packet, (blocks, idx), (blocks, idx + 1), session_id,
+                    progress_supported, nonces, abort_check=abort_check,
+                )
+                if restart_required:
+                    if session_restarts >= MAX_SESSION_RESTARTS:
+                        return False, None, "лимит перезапуска сессии исчерпан", "verify", idx
+                    ok, status, error = erase_session(
+                        ser, session_id, progress_supported, nonces,
+                        abort_check=abort_check,
+                    )
+                    if not ok:
+                        return False, status, error, "erase", idx
+                    session_restarts += 1
+                    restart = True
+                    if on_progress is not None:
+                        on_progress("restart", 0, blocks)
+                    break
+                if not ok:
+                    return False, status, error, "verify", idx
+                if on_progress is not None:
+                    on_progress("verify", idx + 1, blocks)
+            if restart:
+                continue
+
+        if abort_check is not None and abort_check():
+            return False, None, "Операция отменена", "cancelled", None
+        if progress_supported:
+            expected = (blocks, blocks if do_verify else 0)
+            ok, error = confirm_progress(ser, session_id, expected, nonces)
+            if not ok:
+                return False, None, error, "progress", None
+        return True, ST_OK, None, None, None
 
 
 def send_read_packet(ser, packet, timeout=TIMEOUT_CMD):
